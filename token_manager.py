@@ -27,13 +27,6 @@ from utils import (
     is_jwt_valid,
 )
 
-if sys.platform == "win32":
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 TOKEN_BD_FILE = os.path.join(BASE_DIR, "token_bd.json")
@@ -50,7 +43,6 @@ ACCOUNT_AUTO_CANDIDATES = (
     "Account.txt", "account.txt", "Accounts.txt", "accounts.txt",
 )
 ACCOUNTS_JSON_CANDIDATES = ("accounts.json", "Account.json", "Accounts.json")
-DEVICES_JSON_FILE = os.path.join(BASE_DIR, "devices.json")
 PROXY_FILE_CANDIDATES = ("proxy.txt", "proxies.txt", "Proxy.txt", "Proxies.txt")
 
 OAUTH_V2_URL = "https://100067.connect.garena.com/api/v2/oauth/guest/token:grant"

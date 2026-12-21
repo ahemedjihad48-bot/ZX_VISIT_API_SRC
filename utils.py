@@ -51,6 +51,7 @@ REGION_SERVERS = {
 AUTO_LOGIN_BASES = (
     ("https://loginbp.ppmainecoonghj.com", "BD"),
     ("https://loginbp.freefireind.in", "IND"),
+    ("https://client.ind.freefiremobile.com", "IND"),
     ("https://loginbp.ggblueshark.com", "SG"),
     ("https://loginbp.us.freefiremobile.com", "BR"),
 )
@@ -488,6 +489,11 @@ def is_jwt_valid(token, buffer_sec=120):
         return False
 
 
+def _is_ind_server(url):
+    u = str(url or "").lower()
+    return ("freefireind" in u) or (".ind." in u) or ("clientind" in u)
+
+
 def extract_major_login_result(response_bytes, fallback_region="BD"):
     tree = parse_proto_response(response_bytes)
     jwt_token = tree.get(8) if isinstance(tree.get(8), str) else ""
@@ -502,24 +508,47 @@ def extract_major_login_result(response_bytes, fallback_region="BD"):
         s = raw_srv.strip()
         server_url = (s if s.startswith("http") else f"https://{s}").rstrip("/")
 
-    region = ""
-    jwt_meta = decode_jwt_payload(jwt_token)
-    jwt_reg = str(jwt_meta.get("noti_region") or jwt_meta.get("lock_region") or jwt_meta.get("region") or "").upper()
-    if jwt_reg in REGION_SERVERS:
-        region = jwt_reg
-
-    for fn, val in tree.items():
-        if not isinstance(val, str):
-            continue
-        txt = val.strip()
-        if not server_url and (txt.startswith("https://") or txt.startswith("http://")):
-            if "client" in txt:
+    if not server_url:
+        for val in tree.values():
+            if not isinstance(val, str):
+                continue
+            txt = val.strip()
+            if (txt.startswith("https://") or txt.startswith("http://")) and "client" in txt:
                 server_url = txt.rstrip("/")
-        elif not region and fn in (2, 3, 12, 13) and txt.upper() in REGION_SERVERS:
-            region = txt.upper()
+                break
+
+    jwt_meta = decode_jwt_payload(jwt_token)
+    lock_reg = str(jwt_meta.get("lock_region") or "").upper().strip()
+    jwt_reg = str(jwt_meta.get("region") or "").upper().strip()
+    noti_reg = str(jwt_meta.get("noti_region") or "").upper().strip()
+    fb_reg = str(fallback_region or "").upper().strip()
+
+    region = ""
+    if _is_ind_server(server_url):
+        region = "IND"
+    elif lock_reg in REGION_SERVERS or lock_reg == "IN":
+        region = "IND" if lock_reg == "IN" else lock_reg
+    elif jwt_reg in REGION_SERVERS or jwt_reg == "IN":
+        region = "IND" if jwt_reg == "IN" else jwt_reg
 
     if not region:
-        region = str(fallback_region or "BD").upper()
+        for fn in (2, 3, 12, 13):
+            val = tree.get(fn)
+            if isinstance(val, str):
+                cand = val.strip().upper()
+                if cand in REGION_SERVERS or cand == "IN":
+                    region = "IND" if cand == "IN" else cand
+                    break
+
+    if not region and (fb_reg in REGION_SERVERS or fb_reg == "IN"):
+        region = "IND" if fb_reg == "IN" else fb_reg
+
+    if not region and (noti_reg in REGION_SERVERS or noti_reg == "IN"):
+        region = "IND" if noti_reg == "IN" else noti_reg
+
+    if not region:
+        region = "BD"
+
     if not server_url:
         server_url = REGION_SERVERS.get(region, "https://clientbp.ppmainecoonghj.com")
 
