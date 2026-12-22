@@ -19,6 +19,9 @@ GEN_AKEY = GEN_HKEY.encode("utf-8")
 
 OB56_AES_KEY = base64.b64decode("ND4hP0RNRio0VSs6VCQuNA==")
 OB56_AES_IV = base64.b64decode("dHJ1MSplTiF0SUMuYn1qfg==")
+LEGACY_AES_KEY = b"Yg&tc%DEuh6%Zc^8"
+LEGACY_AES_IV = b"6oyZDr22E3ychjM%"
+
 OB56_F102 = base64.b64decode("SlIXF1haXwhIUw4XDlgRDRc6XQUIVFxzCRQHahUHUltDa1oBYg==")
 OB56_F108 = base64.b64decode(
     "R0dSRQEBAQB0AgAAocAy2pc5/KnUJnWzauLYux62I2Pbnpqs9eMbabukKfGWryqNB/xhMkFxj3thQQn6Otc3907QfYECcZYGq+Sgi5U1tO3ryCDzKnG17GwTaRuV/ybcP8BMe1aWF0O6OYWAzIL+ZTAF9BegWBT02ackpLDIiVTBQcdl3n7kgzz3LbVstlsEFED7yFy5AetqjDkZiWReGCM9QOtIhBHXHNqa8Ce5dG0FqNTq+nN9ud1Kh27ujMtafXaumsPHhqLmAbwOvVBpajSzsODmunS0YIzXOzpROs2p7dwF0j2tdLSEDZnhx6u32IDBUZgGEkumOu2kKlZY5FtzEdWn0OHR4XyVu4PJ8jxtX/oy7yqhMUCEcn//lXBPUZTi95zQLF3VQHox+t5l9TJG1/HyZy662Oy9XO8vVTWPIDB7gGQvK2lLs0u1Gj7r9hX54NyBV/Fa3qT7EYfa6vERQcX0KZvf6/XagC/8qi0sHc2g7Loq8vuVoDqTpgGJUI8dVaPodZ/BLxWJpAvndvlBJQEno6TFDPs8UnIgEYHGFaR5/3OyafTQrUJ+yVef7HFM5Ggh2xKF86psSsCMGNIJ3R22ZcSX8kkm+2P/wpkja8EriwqO7HsC+hvSoNFjtSUgcGqWrtpbcVFErW9DdgrBuOZNVRPE6wp7648fxFrMkqj3zud/7j40EalPuBkhqzR6YShNIDGJlneg7+EaT6QKRuU/89nh4zPeIV7qqxbY8WiFxF8aEc8o1P49CPWNNKCjJrubxDdPxevz+N94FjCwTRBnkTl8JqN/iRrrFyK3LDwheJ8HU9Y9UIsnBdYqS1Zxrvro6QLAQd6gS9v3FSOoW7uzeY4WITMBfUdRZlzR9vOVndXUjXhzVBuMCt5XMelLgXf2sIk="
@@ -58,8 +61,9 @@ AUTO_LOGIN_BASES = (
 
 CLUSTER_SERVERS = (
     "https://clientbp.ppmainecoonghj.com",
-    "https://clientbp.freefireind.in",
     "https://clientbp.ggblueshark.com",
+    "https://clientbp.freefireind.in",
+    "https://client.ind.freefiremobile.com",
     "https://client.us.freefiremobile.com",
 )
 
@@ -118,6 +122,11 @@ def aes_encrypt_ob56(raw_bytes):
     return cipher.encrypt(pad(raw_bytes, AES.block_size))
 
 
+def aes_encrypt_legacy(raw_bytes):
+    cipher = AES.new(LEGACY_AES_KEY, AES.MODE_CBC, LEGACY_AES_IV)
+    return cipher.encrypt(pad(raw_bytes, AES.block_size))
+
+
 def aes_decrypt_ob56(raw_bytes):
     if not raw_bytes or len(raw_bytes) < 16 or len(raw_bytes) % 16 != 0:
         return None
@@ -127,9 +136,26 @@ def aes_decrypt_ob56(raw_bytes):
         return None
 
 
-def create_encrypted_uid_payload(uid):
-    raw_proto = b"\x08" + encode_varint(int(uid)) + b"\x10\x07"
+def aes_decrypt_legacy(raw_bytes):
+    if not raw_bytes or len(raw_bytes) < 16 or len(raw_bytes) % 16 != 0:
+        return None
+    try:
+        return unpad(AES.new(LEGACY_AES_KEY, AES.MODE_CBC, LEGACY_AES_IV).decrypt(raw_bytes), AES.block_size)
+    except Exception:
+        return None
+
+
+def create_encrypted_uid_payload(uid, mode="ob56_f7"):
+    f2 = b"\x10\x01" if str(mode).endswith("_f1") else b"\x10\x07"
+    raw_proto = b"\x08" + encode_varint(int(uid)) + f2
+    if str(mode).startswith("legacy"):
+        return aes_encrypt_legacy(raw_proto)
     return aes_encrypt_ob56(raw_proto)
+
+
+def create_uid_payload_variants(uid):
+    modes = ("ob56_f7", "ob56_f1", "legacy_f7", "legacy_f1")
+    return [(m, create_encrypted_uid_payload(uid, mode=m)) for m in modes]
 
 
 def build_ob56_login_fields(
@@ -328,6 +354,49 @@ def read_varint(buf, pos):
         if shift > 63:
             return None, pos
     return None, pos
+
+
+def parse_proto_raw_fields(buf):
+    out = {}
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        key, pos = read_varint(buf, pos)
+        if key is None or key == 0:
+            break
+        fn = key >> 3
+        wt = key & 7
+        if fn == 0:
+            break
+        if wt == 0:
+            v, pos = read_varint(buf, pos)
+            if v is None:
+                break
+            if fn not in out:
+                out[fn] = v
+        elif wt == 1:
+            if pos + 8 > n:
+                break
+            if fn not in out:
+                out[fn] = int.from_bytes(buf[pos:pos + 8], "little")
+            pos += 8
+        elif wt == 2:
+            ln, pos = read_varint(buf, pos)
+            if ln is None or ln < 0 or pos + ln > n:
+                break
+            raw = buf[pos:pos + ln]
+            pos += ln
+            if fn not in out:
+                out[fn] = raw
+        elif wt == 5:
+            if pos + 4 > n:
+                break
+            if fn not in out:
+                out[fn] = int.from_bytes(buf[pos:pos + 4], "little")
+            pos += 4
+        else:
+            break
+    return out
 
 
 def decode_proto_tree(buf, depth=0):
@@ -559,28 +628,48 @@ def extract_major_login_result(response_bytes, fallback_region="BD"):
     }
 
 
-def extract_profile_info(response_bytes):
-    try:
-        tree = parse_proto_response(response_bytes)
-        basic = tree.get(1)
-        if not isinstance(basic, dict):
-            return None
-        uid_val = int(basic.get(1, 0)) if isinstance(basic.get(1), int) else 0
-        nickname = basic.get(3, "") if isinstance(basic.get(3), str) else ""
-        region = basic.get(5, "").upper() if isinstance(basic.get(5), str) else ""
-        level = int(basic.get(6, 0)) if isinstance(basic.get(6), int) else 0
-        likes = int(basic.get(21, 0)) if isinstance(basic.get(21), int) else 0
-        if uid_val == 0 and not nickname:
-            return None
-        return {
-            "uid": uid_val,
-            "nickname": nickname,
-            "region": region,
-            "level": level,
-            "likes": likes,
-        }
-    except Exception:
+def _extract_profile_from_buf(buf):
+    top = parse_proto_raw_fields(buf)
+    basic_raw = top.get(1)
+    if not isinstance(basic_raw, (bytes, bytearray)) or len(basic_raw) < 4:
         return None
+    basic = parse_proto_raw_fields(basic_raw)
+    uid_val = int(basic.get(1, 0)) if isinstance(basic.get(1), int) else 0
+    nick_raw = basic.get(3, b"")
+    reg_raw = basic.get(5, b"")
+    nickname = nick_raw.decode("utf-8", errors="ignore").strip() if isinstance(nick_raw, (bytes, bytearray)) else ""
+    region = reg_raw.decode("utf-8", errors="ignore").strip().upper() if isinstance(reg_raw, (bytes, bytearray)) else ""
+    level = int(basic.get(6, 0)) if isinstance(basic.get(6), int) else 0
+    likes = int(basic.get(21, 0)) if isinstance(basic.get(21), int) else 0
+    if uid_val == 0 and not nickname:
+        return None
+    return {
+        "uid": uid_val,
+        "nickname": nickname,
+        "region": region,
+        "level": level,
+        "likes": likes,
+    }
+
+
+def extract_profile_info(response_bytes):
+    if not response_bytes:
+        return None
+    candidates = [response_bytes]
+    dec_ob = aes_decrypt_ob56(response_bytes)
+    if dec_ob:
+        candidates.append(dec_ob)
+    dec_leg = aes_decrypt_legacy(response_bytes)
+    if dec_leg:
+        candidates.append(dec_leg)
+    for buf in candidates:
+        try:
+            res = _extract_profile_from_buf(buf)
+            if res:
+                return res
+        except Exception:
+            continue
+    return None
 
 
 def get_server_url(region, custom_url=None):
