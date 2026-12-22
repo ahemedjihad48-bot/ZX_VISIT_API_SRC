@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import random
 import re
@@ -9,7 +10,13 @@ import time
 import uuid
 import aiohttp
 from flask import Flask, jsonify, request
-from token_manager import ensure_all_tokens, load_accounts, load_proxies, load_saved_tokens
+from token_manager import (
+    ensure_all_tokens,
+    load_accounts,
+    load_proxies,
+    load_saved_tokens,
+    parse_token_items,
+)
 from utils import (
     CLUSTER_SERVERS,
     GEN_UA_UNITY,
@@ -22,16 +29,33 @@ from utils import (
 
 app = Flask(__name__)
 
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 DEFAULT_VISITS = 10000
 DEFAULT_TOKEN_DELAY = 1.05
 DEFAULT_MAX_CONCURRENCY = 200
 DEFAULT_MAX_ACCOUNTS = 0
+DEFAULT_VERCEL_BUDGET = float(os.environ.get("VERCEL_TIME_BUDGET", "50"))
 MIN_VALID_BODY_BYTES = 32
-REQUEST_TIMEOUT = 12
+REQUEST_TIMEOUT = 10 if IS_VERCEL else 12
+REMOTE_CACHE_TTL = 300
 MAX_STORED_JOBS = 50
 
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
+_REMOTE_CACHE = {
+    "fetched_at": 0.0,
+    "bd": [],
+    "ind": [],
+    "source": "local",
+}
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+    return response
 
 
 def build_headers(token, host, ts_val=None):
@@ -52,6 +76,60 @@ def build_headers(token, host, ts_val=None):
 
 def extract_host(server_url):
     return re.sub(r"^https?://", "", str(server_url)).split("/")[0]
+
+
+def _get_remote_token_urls():
+    bd_url = os.environ.get("TOKEN_BD_URL", "").strip()
+    ind_url = os.environ.get("TOKEN_IND_URL", "").strip()
+    repo = os.environ.get("GITHUB_REPO", "").strip().strip("/")
+    branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+    if repo and not bd_url:
+        bd_url = f"https://raw.githubusercontent.com/{repo}/{branch}/token_bd.json"
+    if repo and not ind_url:
+        ind_url = f"https://raw.githubusercontent.com/{repo}/{branch}/ind.json"
+    return bd_url, ind_url
+
+
+async def _fetch_remote_json(session, url, default_region):
+    if not url:
+        return []
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+            if resp.status != 200:
+                return []
+            text = await resp.text()
+            raw = json.loads(text)
+            return parse_token_items(raw, default_region=default_region)
+    except Exception:
+        return []
+
+
+async def get_available_tokens(force_remote=False):
+    bd_url, ind_url = _get_remote_token_urls()
+    if bd_url or ind_url:
+        now = time.time()
+        if not force_remote and (now - _REMOTE_CACHE["fetched_at"]) < REMOTE_CACHE_TTL:
+            if _REMOTE_CACHE["bd"] or _REMOTE_CACHE["ind"]:
+                return list(_REMOTE_CACHE["bd"]), list(_REMOTE_CACHE["ind"]), "github_raw_cache"
+
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        conn = aiohttp.TCPConnector(family=socket.AF_INET, ssl=ssl_ctx)
+        async with aiohttp.ClientSession(connector=conn) as session:
+            bd_remote, ind_remote = await asyncio.gather(
+                _fetch_remote_json(session, bd_url, "BD"),
+                _fetch_remote_json(session, ind_url, "IND"),
+            )
+        if bd_remote or ind_remote:
+            _REMOTE_CACHE["fetched_at"] = now
+            _REMOTE_CACHE["bd"] = bd_remote
+            _REMOTE_CACHE["ind"] = ind_remote
+            _REMOTE_CACHE["source"] = "github_raw"
+            return list(bd_remote), list(ind_remote), "github_raw"
+
+    bd_local, ind_local = load_saved_tokens()
+    return bd_local, ind_local, "local"
 
 
 def _prune_old_jobs_locked():
@@ -116,6 +194,7 @@ async def dispatch_paced_visits(
     target_visits,
     token_delay,
     max_concurrency,
+    time_budget=0.0,
     proxies=None,
     job_id=None,
 ):
@@ -135,6 +214,8 @@ async def dispatch_paced_visits(
         enable_cleanup_closed=True,
     )
     timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT, connect=5)
+    start_t = time.perf_counter()
+    deadline = (start_t + time_budget) if (time_budget and time_budget > 0) else None
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         target_server, profile, probe_token = await probe_target_server(session, uid, payload, tokens)
@@ -148,6 +229,7 @@ async def dispatch_paced_visits(
                 "throttled": 0,
                 "dead_tokens": 0,
                 "accounts_used": 0,
+                "budget_hit": False,
                 "detail": f"Probe failed on {target_server}",
             }
 
@@ -184,6 +266,7 @@ async def dispatch_paced_visits(
                 "throttled": 0,
                 "dead_tokens": 0,
                 "accounts_used": 0,
+                "budget_hit": False,
                 "detail": "No matching region tokens available",
             }
 
@@ -192,7 +275,6 @@ async def dispatch_paced_visits(
         host = extract_host(target_server)
         sem = asyncio.Semaphore(min(max_concurrency, pool_size))
         stop_evt = asyncio.Event()
-        start_t = time.perf_counter()
 
         state = {
             "verified": 1,
@@ -202,6 +284,7 @@ async def dispatch_paced_visits(
             "attempts": 1,
             "in_flight": 0,
             "consecutive_fail": 0,
+            "budget_hit": False,
         }
         max_attempts = max(target_visits + 50, int(target_visits * 1.35))
         proxy_list = list(proxies) if proxies else []
@@ -220,7 +303,7 @@ async def dispatch_paced_visits(
             dead_tokens=0,
         )
 
-        if target_visits <= 1:
+        if target_visits <= 1 or (deadline is not None and time.perf_counter() >= deadline):
             return {
                 "ok": True,
                 "profile": profile,
@@ -230,20 +313,43 @@ async def dispatch_paced_visits(
                 "throttled": 0,
                 "dead_tokens": 0,
                 "accounts_used": pool_size,
+                "budget_hit": target_visits > 1,
                 "detail": "",
             }
 
+        async def _sleep_bounded(seconds):
+            if seconds <= 0:
+                return True
+            if deadline is not None:
+                rem = deadline - time.perf_counter()
+                if rem <= 0.15:
+                    state["budget_hit"] = True
+                    stop_evt.set()
+                    return False
+                seconds = min(seconds, max(0.0, rem - 0.1))
+            if seconds > 0:
+                await asyncio.sleep(seconds)
+            if deadline is not None and time.perf_counter() >= deadline:
+                state["budget_hit"] = True
+                stop_evt.set()
+                return False
+            return not stop_evt.is_set()
+
         async def token_worker(worker_idx, token_str):
             if token_delay > 0 and pool_size > 1:
-                stagger = (worker_idx / pool_size) * min(token_delay, 1.5)
-                if stagger > 0:
-                    await asyncio.sleep(stagger)
+                stagger = (worker_idx / pool_size) * min(token_delay, 1.2)
+                if not await _sleep_bounded(stagger):
+                    return
 
             last_sent_sec = int(time.time()) if token_str == probe_token else 0
             fail_streak = 0
             proxy_url = proxy_list[worker_idx % len(proxy_list)] if proxy_list else None
 
             while not stop_evt.is_set():
+                if deadline is not None and time.perf_counter() >= deadline:
+                    state["budget_hit"] = True
+                    stop_evt.set()
+                    return
                 if state["verified"] >= target_visits:
                     stop_evt.set()
                     return
@@ -251,15 +357,23 @@ async def dispatch_paced_visits(
                     stop_evt.set()
                     return
                 if state["verified"] + state["in_flight"] >= target_visits:
-                    await asyncio.sleep(0.05)
+                    if not await _sleep_bounded(0.05):
+                        return
                     continue
 
                 if token_delay >= 1.0:
                     now_sec = int(time.time())
                     if now_sec <= last_sent_sec:
-                        await asyncio.sleep(max(0.05, (last_sent_sec + 1.02) - time.time()))
+                        wait_s = max(0.05, (last_sent_sec + 1.02) - time.time())
+                        if not await _sleep_bounded(wait_s):
+                            return
                         if stop_evt.is_set() or state["verified"] >= target_visits:
                             return
+
+                if deadline is not None and (deadline - time.perf_counter()) < 0.4:
+                    state["budget_hit"] = True
+                    stop_evt.set()
+                    return
 
                 state["attempts"] += 1
                 state["in_flight"] += 1
@@ -270,9 +384,19 @@ async def dispatch_paced_visits(
 
                 status_code = 0
                 body_len = 0
+                req_timeout = None
+                if deadline is not None:
+                    rem_t = max(1.0, min(float(REQUEST_TIMEOUT), deadline - time.perf_counter()))
+                    req_timeout = aiohttp.ClientTimeout(total=rem_t, connect=min(4.0, rem_t))
                 try:
                     async with sem:
-                        async with session.post(endpoint_url, data=payload, headers=headers, proxy=proxy_url) as resp:
+                        async with session.post(
+                            endpoint_url,
+                            data=payload,
+                            headers=headers,
+                            proxy=proxy_url,
+                            timeout=req_timeout,
+                        ) as resp:
                             body = await resp.read()
                             status_code = resp.status
                             body_len = len(body) if body else 0
@@ -301,7 +425,8 @@ async def dispatch_paced_visits(
                     if fail_streak >= 6:
                         state["dead_tokens"] += 1
                         return
-                    await asyncio.sleep(max(token_delay * 1.8, 1.5))
+                    if not await _sleep_bounded(max(token_delay * 1.8, 1.5)):
+                        return
                     continue
                 else:
                     fail_streak += 1
@@ -333,8 +458,8 @@ async def dispatch_paced_visits(
                     elapsed_req = time.perf_counter() - t_req
                     jitter = random.uniform(0.0, min(0.18, token_delay * 0.15))
                     wait_sec = (token_delay + jitter) - elapsed_req
-                    if wait_sec > 0:
-                        await asyncio.sleep(wait_sec)
+                    if not await _sleep_bounded(wait_sec):
+                        return
 
         await asyncio.gather(*(token_worker(i, tok) for i, tok in enumerate(unique_tokens)))
 
@@ -347,6 +472,7 @@ async def dispatch_paced_visits(
             "throttled": state["throttled"],
             "dead_tokens": state["dead_tokens"],
             "accounts_used": pool_size,
+            "budget_hit": state["budget_hit"] and state["verified"] < target_visits,
             "detail": "",
         }
 
@@ -357,10 +483,11 @@ async def run_send_visit(
     token_delay,
     max_concurrency,
     max_accounts,
+    time_budget=0.0,
     use_proxy=False,
     job_id=None,
 ):
-    bd_tokens, ind_tokens = load_saved_tokens()
+    bd_tokens, ind_tokens, token_source = await get_available_tokens(force_remote=False)
     if max_accounts and max_accounts > 0:
         tokens = bd_tokens[:max_accounts] + ind_tokens[:max_accounts]
     else:
@@ -374,8 +501,9 @@ async def run_send_visit(
         tokens, total_accounts, login_failed, last_error = await ensure_all_tokens(
             force=False,
             concurrency=12,
-            max_accounts=max_accounts if max_accounts and max_accounts > 0 else None,
+            max_accounts=max_accounts if max_accounts and max_accounts > 0 else (30 if IS_VERCEL else None),
         )
+        token_source = "live_login"
 
     if not tokens:
         return {
@@ -384,6 +512,7 @@ async def run_send_visit(
             "detail": last_error,
             "total_accounts": total_accounts,
             "login_failed": login_failed,
+            "token_source": token_source,
         }
 
     proxies = load_proxies() if use_proxy else None
@@ -393,11 +522,13 @@ async def run_send_visit(
         target_visits=target_visits,
         token_delay=token_delay,
         max_concurrency=max_concurrency,
+        time_budget=time_budget,
         proxies=proxies,
         job_id=job_id,
     )
     res["total_accounts"] = total_accounts
     res["login_failed"] = login_failed
+    res["token_source"] = token_source
     return res
 
 
@@ -411,6 +542,7 @@ def _background_runner(job_id, uid, target_visits, token_delay, max_concurrency,
                 token_delay=token_delay,
                 max_concurrency=max_concurrency,
                 max_accounts=max_accounts,
+                time_budget=0.0,
                 use_proxy=use_proxy,
                 job_id=job_id,
             )
@@ -456,20 +588,21 @@ def _background_runner(job_id, uid, target_visits, token_delay, max_concurrency,
 @app.route("/", methods=["GET"])
 def index():
     accounts = load_accounts()
-    bd_tokens, ind_tokens = load_saved_tokens()
+    bd_tokens, ind_tokens, source = asyncio.run(get_available_tokens(force_remote=False))
     return jsonify({
-        "service": "FF Auto-Region Profile Visit API",
+        "service": "ZX JIHAD FF Profile Visit API",
         "version": RELEASE_VERSION,
+        "platform": "vercel" if IS_VERCEL else "server",
+        "token_source": source,
         "accounts_in_file": len(accounts),
         "token_bd_valid": len(bd_tokens),
         "ind_json_valid": len(ind_tokens),
         "default_visits": DEFAULT_VISITS,
         "default_token_delay_sec": DEFAULT_TOKEN_DELAY,
+        "vercel_time_budget_sec": DEFAULT_VERCEL_BUDGET if IS_VERCEL else 0,
         "endpoints": [
             "/send-visit?uid=10609031393",
             "/send-visit?uid=10609031393&count=10000&delay=1.05",
-            "/send-visit?uid=10609031393&bg=1",
-            "/status?job_id=<id>",
             "/refresh",
         ],
     })
@@ -477,10 +610,28 @@ def index():
 
 @app.route("/refresh", methods=["GET"])
 def refresh_tokens():
+    bd_url, ind_url = _get_remote_token_urls()
     force = request.args.get("force", "0") in ("1", "true", "yes")
-    limit_param = request.args.get("limit")
-    max_acc = int(limit_param) if limit_param and limit_param.isdigit() and int(limit_param) > 0 else None
     start_time = time.perf_counter()
+
+    if (bd_url or ind_url) and not force:
+        bd_tokens, ind_tokens, source = asyncio.run(get_available_tokens(force_remote=True))
+        elapsed = round(time.perf_counter() - start_time, 2)
+        return jsonify({
+            "status": "success" if (bd_tokens or ind_tokens) else "failed",
+            "source": source,
+            "token_bd_valid": len(bd_tokens),
+            "ind_json_valid": len(ind_tokens),
+            "valid_tokens": len(bd_tokens) + len(ind_tokens),
+            "time_taken_sec": elapsed,
+        })
+
+    limit_param = request.args.get("limit")
+    if limit_param and limit_param.isdigit() and int(limit_param) > 0:
+        max_acc = int(limit_param)
+    else:
+        max_acc = 40 if IS_VERCEL else None
+
     tokens, total_accounts, login_failed, last_error = asyncio.run(
         ensure_all_tokens(force=force, concurrency=12, max_accounts=max_acc)
     )
@@ -488,6 +639,7 @@ def refresh_tokens():
     elapsed = round(time.perf_counter() - start_time, 2)
     resp = {
         "status": "success" if tokens else "failed",
+        "platform": "vercel" if IS_VERCEL else "server",
         "accounts_in_file": total_accounts,
         "token_bd_valid": len(bd_tokens),
         "ind_json_valid": len(ind_tokens),
@@ -502,6 +654,12 @@ def refresh_tokens():
 
 @app.route("/status", methods=["GET"])
 def job_status():
+    if IS_VERCEL:
+        return jsonify({
+            "status": "info",
+            "platform": "vercel",
+            "message": "Background jobs are disabled on Vercel serverless. Call /send-visit directly.",
+        }), 200
     job_id = request.args.get("job_id", "").strip()
     with _JOBS_LOCK:
         if not job_id:
@@ -536,10 +694,20 @@ def send_visit():
         max_concurrency = DEFAULT_MAX_CONCURRENCY
     max_concurrency = max(1, min(max_concurrency, 500))
 
+    default_budget = DEFAULT_VERCEL_BUDGET if IS_VERCEL else 0.0
+    try:
+        time_budget = float(request.args.get("budget", default_budget))
+    except ValueError:
+        time_budget = default_budget
+    if IS_VERCEL:
+        time_budget = max(5.0, min(time_budget, 55.0))
+    else:
+        time_budget = max(0.0, time_budget)
+
     acc_param = request.args.get("accounts")
     max_accounts = int(acc_param) if acc_param and acc_param.isdigit() and int(acc_param) > 0 else DEFAULT_MAX_ACCOUNTS
     use_proxy = request.args.get("proxy", "0") in ("1", "true", "yes")
-    run_bg = request.args.get("bg", "0") in ("1", "true", "yes")
+    run_bg = (not IS_VERCEL) and (request.args.get("bg", "0") in ("1", "true", "yes"))
 
     if run_bg:
         job_id = uuid.uuid4().hex[:12]
@@ -583,6 +751,7 @@ def send_visit():
             token_delay=token_delay,
             max_concurrency=max_concurrency,
             max_accounts=max_accounts,
+            time_budget=time_budget,
             use_proxy=use_proxy,
         )
     )
@@ -592,6 +761,7 @@ def send_visit():
         message = result.get("error") or result.get("detail") or "Player not found or region mismatch"
         body = {
             "status": "failed",
+            "platform": "vercel" if IS_VERCEL else "server",
             "uid": int(uid_str),
             "message": message,
             "accounts_in_file": result["total_accounts"],
@@ -605,8 +775,13 @@ def send_visit():
     profile = result["profile"]
     accounts_used = result["accounts_used"]
     verified = result["verified"]
-    return jsonify({
-        "status": "success",
+    remaining = max(0, target_visits - verified)
+    is_partial = bool(result.get("budget_hit") and remaining > 0)
+
+    payload_out = {
+        "status": "partial" if is_partial else "success",
+        "platform": "vercel" if IS_VERCEL else "server",
+        "token_source": result.get("token_source", "local"),
         "uid": int(uid_str),
         "region": profile.get("region", "AUTO"),
         "nickname": profile.get("nickname", ""),
@@ -614,9 +789,13 @@ def send_visit():
         "likes": profile.get("likes", 0),
         "target_visits": target_visits,
         "visits_sent": verified,
+        "remaining_visits": remaining,
         "failed": result["failed"],
         "time_taken_sec": elapsed,
-    }), 200
+    }
+    if is_partial:
+        payload_out["next_url"] = f"/send-visit?uid={uid_str}&count={remaining}&delay={token_delay}"
+    return jsonify(payload_out), 200
 
 
 if __name__ == "__main__":
