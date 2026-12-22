@@ -28,6 +28,7 @@ from utils import (
 )
 
 app = Flask(__name__)
+app.url_map.strict_slashes = False
 
 IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 DEFAULT_VISITS = 10000
@@ -586,6 +587,9 @@ def _background_runner(job_id, uid, target_visits, token_delay, max_concurrency,
 
 
 @app.route("/", methods=["GET"])
+@app.route("/api", methods=["GET"])
+@app.route("/api/index", methods=["GET"])
+@app.route("/api/index.py", methods=["GET"])
 def index():
     accounts = load_accounts()
     bd_tokens, ind_tokens, source = asyncio.run(get_available_tokens(force_remote=False))
@@ -609,6 +613,7 @@ def index():
 
 
 @app.route("/refresh", methods=["GET"])
+@app.route("/api/refresh", methods=["GET"])
 def refresh_tokens():
     bd_url, ind_url = _get_remote_token_urls()
     force = request.args.get("force", "0") in ("1", "true", "yes")
@@ -653,6 +658,7 @@ def refresh_tokens():
 
 
 @app.route("/status", methods=["GET"])
+@app.route("/api/status", methods=["GET"])
 def job_status():
     if IS_VERCEL:
         return jsonify({
@@ -671,8 +677,16 @@ def job_status():
 
 
 @app.route("/send-visit", methods=["GET"])
+@app.route("/send_visit", methods=["GET"])
+@app.route("/visit", methods=["GET"])
+@app.route("/api/send-visit", methods=["GET"])
+@app.route("/api/visit", methods=["GET"])
 def send_visit():
     uid_str = request.args.get("uid", "").strip()
+    return _process_visit_request(uid_str)
+
+
+def _process_visit_request(uid_str):
     if not uid_str.isdigit():
         return jsonify({"status": "error", "message": "Valid uid parameter required"}), 400
 
@@ -791,11 +805,37 @@ def send_visit():
         "visits_sent": verified,
         "remaining_visits": remaining,
         "failed": result["failed"],
+        "throttled": result["throttled"],
+        "dead_tokens": result["dead_tokens"],
+        "accounts_used": accounts_used,
+        "delay_per_token_sec": token_delay,
+        "visits_per_account": round(verified / accounts_used, 1) if accounts_used else 0,
         "time_taken_sec": elapsed,
     }
     if is_partial:
         payload_out["next_url"] = f"/send-visit?uid={uid_str}&count={remaining}&delay={token_delay}"
     return jsonify(payload_out), 200
+
+
+@app.route("/<region>/<uid>", methods=["GET"])
+def send_visit_region_path(region, uid):
+    return _process_visit_request(str(uid).strip())
+
+
+@app.errorhandler(404)
+def not_found_handler(_err):
+    return jsonify({
+        "status": "error",
+        "message": "Endpoint not found",
+        "requested_path": request.path,
+        "valid_endpoints": [
+            "/",
+            "/send-visit?uid=10609031393",
+            "/visit?uid=10609031393",
+            "/refresh",
+            "/status",
+        ],
+    }), 404
 
 
 if __name__ == "__main__":
