@@ -27,23 +27,57 @@ from utils import (
     is_jwt_valid,
 )
 
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+IS_VERCEL = bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TMP_DIR = "/tmp"
+
+ACCOUNT_BD_FILE = os.path.join(BASE_DIR, "Account_bd.txt")
+ACCOUNT_IND_FILE = os.path.join(BASE_DIR, "Account_ind.txt")
 
 TOKEN_BD_FILE = os.path.join(BASE_DIR, "token_bd.json")
 TOKEN_IND_FILE = os.path.join(BASE_DIR, "ind.json")
 TOKEN_IND_ALT_FILE = os.path.join(BASE_DIR, "token_ind.json")
 
-ACCOUNT_BD_CANDIDATES = (
-    "Account_bd.txt", "account_bd.txt", "Accounts_bd.txt", "accounts_bd.txt", "bd.txt", "BD.txt",
-)
-ACCOUNT_IND_CANDIDATES = (
-    "Account_ind.txt", "account_ind.txt", "Accounts_ind.txt", "accounts_ind.txt", "ind.txt", "IND.txt",
-)
-ACCOUNT_AUTO_CANDIDATES = (
-    "Account.txt", "account.txt", "Accounts.txt", "accounts.txt",
-)
-ACCOUNTS_JSON_CANDIDATES = ("accounts.json", "Account.json", "Accounts.json")
-PROXY_FILE_CANDIDATES = ("proxy.txt", "proxies.txt", "Proxy.txt", "Proxies.txt")
+TMP_TOKEN_BD_FILE = os.path.join(TMP_DIR, "token_bd.json")
+TMP_TOKEN_IND_FILE = os.path.join(TMP_DIR, "ind.json")
+
+BD_NAME_SET = {
+    "account_bd.txt",
+    "accounts_bd.txt",
+    "account-bd.txt",
+    "accounts-bd.txt",
+    "bd.txt",
+    "bd_account.txt",
+    "bd_accounts.txt",
+}
+IND_NAME_SET = {
+    "account_ind.txt",
+    "accounts_ind.txt",
+    "account-ind.txt",
+    "accounts-ind.txt",
+    "ind.txt",
+    "ind_account.txt",
+    "ind_accounts.txt",
+}
+AUTO_NAME_SET = {
+    "account.txt",
+    "accounts.txt",
+}
+JSON_NAME_SET = {
+    "accounts.json",
+    "account.json",
+}
+PROXY_NAME_SET = {
+    "proxy.txt",
+    "proxies.txt",
+}
 
 OAUTH_V2_URL = "https://100067.connect.garena.com/api/v2/oauth/guest/token:grant"
 OAUTH_V1_URL = "https://100067.connect.garena.com/oauth/guest/token/grant"
@@ -70,6 +104,39 @@ def _search_dirs():
     return (BASE_DIR, cwd)
 
 
+def _find_matching_files(name_set):
+    found = []
+    seen_paths = set()
+    for folder in _search_dirs():
+        try:
+            entries = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for fname in entries:
+            if fname.lower() in name_set:
+                full = os.path.abspath(os.path.join(folder, fname))
+                if full not in seen_paths and os.path.isfile(full):
+                    seen_paths.add(full)
+                    found.append((fname, full))
+    return found
+
+
+def ensure_account_files():
+    if IS_VERCEL:
+        return []
+    created = []
+    for path, name_set in ((ACCOUNT_BD_FILE, BD_NAME_SET), (ACCOUNT_IND_FILE, IND_NAME_SET)):
+        if _find_matching_files(name_set):
+            continue
+        try:
+            with open(path, "a", encoding="utf-8"):
+                pass
+            created.append(os.path.basename(path))
+        except OSError:
+            pass
+    return created
+
+
 def _normalize_proxy(raw):
     p = (raw or "").strip()
     if not p or p.startswith("#"):
@@ -86,19 +153,15 @@ def _normalize_proxy(raw):
 
 def load_proxies():
     out = []
-    for folder in _search_dirs():
-        for name in PROXY_FILE_CANDIDATES:
-            path = os.path.join(folder, name)
-            if not os.path.exists(path):
-                continue
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        norm = _normalize_proxy(line)
-                        if norm and norm not in out:
-                            out.append(norm)
-            except Exception:
-                pass
+    for _, path in _find_matching_files(PROXY_NAME_SET):
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
+                for line in f:
+                    norm = _normalize_proxy(line)
+                    if norm and norm not in out:
+                        out.append(norm)
+        except Exception:
+            pass
     return out
 
 
@@ -117,19 +180,28 @@ def load_devices():
     return {}
 
 
+def _parse_account_line(raw_line):
+    line = (raw_line or "").strip().lstrip("\ufeff")
+    if not line or line.startswith("#"):
+        return "", ""
+    for sep in (":", "|", ","):
+        if sep in line:
+            uid, password = line.split(sep, 1)
+            return uid.strip(), password.strip()
+    parts = line.split()
+    if len(parts) >= 2:
+        return parts[0].strip(), parts[1].strip()
+    return "", ""
+
+
 def _read_txt_accounts(path, preferred_region, seen, out):
     if not os.path.exists(path):
         return 0
     added = 0
     try:
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
             for raw_line in f:
-                line = raw_line.strip()
-                if not line or line.startswith("#") or ":" not in line:
-                    continue
-                uid, password = line.split(":", 1)
-                uid = uid.strip()
-                password = password.strip()
+                uid, password = _parse_account_line(raw_line)
                 if not uid or not password or uid in seen:
                     continue
                 seen.add(uid)
@@ -149,54 +221,48 @@ def load_accounts_with_sources():
     seen = set()
     sources = []
 
-    for folder in _search_dirs():
-        for name in ACCOUNT_BD_CANDIDATES:
-            p = os.path.join(folder, name)
-            n = _read_txt_accounts(p, "BD", seen, accounts)
-            if n > 0:
-                sources.append(f"{name}({n})")
-        for name in ACCOUNT_IND_CANDIDATES:
-            p = os.path.join(folder, name)
-            n = _read_txt_accounts(p, "IND", seen, accounts)
-            if n > 0:
-                sources.append(f"{name}({n})")
-        for name in ACCOUNT_AUTO_CANDIDATES:
-            p = os.path.join(folder, name)
-            n = _read_txt_accounts(p, "", seen, accounts)
-            if n > 0:
-                sources.append(f"{name}({n})")
+    for fname, full in _find_matching_files(BD_NAME_SET):
+        n = _read_txt_accounts(full, "BD", seen, accounts)
+        if n > 0:
+            sources.append(f"{fname}({n})")
+
+    for fname, full in _find_matching_files(IND_NAME_SET):
+        n = _read_txt_accounts(full, "IND", seen, accounts)
+        if n > 0:
+            sources.append(f"{fname}({n})")
+
+    for fname, full in _find_matching_files(AUTO_NAME_SET):
+        n = _read_txt_accounts(full, "", seen, accounts)
+        if n > 0:
+            sources.append(f"{fname}({n})")
 
     if accounts:
         return accounts, sources
 
-    for folder in _search_dirs():
-        for jname in ACCOUNTS_JSON_CANDIDATES:
-            jpath = os.path.join(folder, jname)
-            if not os.path.exists(jpath):
-                continue
-            try:
-                with open(jpath, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                added = 0
-                if isinstance(loaded, list):
-                    for item in loaded:
-                        if not isinstance(item, dict):
-                            continue
-                        uid = str(item.get("uid") or "").strip()
-                        password = str(item.get("password") or "").strip()
-                        pref = str(item.get("region") or "").upper()
-                        if uid and password and uid not in seen:
-                            seen.add(uid)
-                            accounts.append({
-                                "uid": uid,
-                                "password": password,
-                                "preferred_region": pref,
-                            })
-                            added += 1
-                if added > 0:
-                    sources.append(f"{jname}({added})")
-            except Exception:
-                pass
+    for fname, jpath in _find_matching_files(JSON_NAME_SET):
+        try:
+            with open(jpath, "r", encoding="utf-8-sig") as f:
+                loaded = json.load(f)
+            added = 0
+            if isinstance(loaded, list):
+                for item in loaded:
+                    if not isinstance(item, dict):
+                        continue
+                    uid = str(item.get("uid") or "").strip()
+                    password = str(item.get("password") or "").strip()
+                    pref = str(item.get("region") or "").upper()
+                    if uid and password and uid not in seen:
+                        seen.add(uid)
+                        accounts.append({
+                            "uid": uid,
+                            "password": password,
+                            "preferred_region": pref,
+                        })
+                        added += 1
+            if added > 0:
+                sources.append(f"{fname}({added})")
+        except Exception:
+            pass
     return accounts, sources
 
 
@@ -205,14 +271,7 @@ def load_accounts():
     return accounts
 
 
-def _read_token_file(path, default_region="BD"):
-    if not os.path.exists(path):
-        return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception:
-        return []
+def parse_token_items(raw, default_region="BD"):
     items = raw.get("tokens", []) if isinstance(raw, dict) else raw
     if not isinstance(items, list):
         return []
@@ -246,22 +305,55 @@ def _read_token_file(path, default_region="BD"):
     return out
 
 
-def _write_json_atomic(path, data):
+def _read_token_file(path, default_region="BD"):
+    if not os.path.exists(path):
+        return []
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        os.replace(tmp, path)
-        return True
-    except OSError:
-        return False
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f)
+    except Exception:
+        return []
+    return parse_token_items(raw, default_region=default_region)
+
+
+def _write_json_atomic(path, data, fallback_path=None):
+    targets = [path]
+    if fallback_path and fallback_path != path:
+        targets.append(fallback_path)
+    for target in targets:
+        try:
+            tmp = target + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, target)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _pick_best_token_list(paths, default_region):
+    existing = []
+    for p in paths:
+        if p and os.path.exists(p):
+            try:
+                mtime = os.path.getmtime(p)
+            except OSError:
+                mtime = 0
+            existing.append((mtime, p))
+    existing.sort(key=lambda x: x[0], reverse=True)
+    for _, p in existing:
+        toks = _read_token_file(p, default_region=default_region)
+        if toks:
+            return toks
+    return []
 
 
 def load_saved_tokens():
-    bd_tokens = _read_token_file(TOKEN_BD_FILE, default_region="BD")
-    ind_tokens = _read_token_file(TOKEN_IND_FILE, default_region="IND")
-    if not ind_tokens:
-        ind_tokens = _read_token_file(TOKEN_IND_ALT_FILE, default_region="IND")
+    bd_paths = [TMP_TOKEN_BD_FILE, TOKEN_BD_FILE] if IS_VERCEL else [TOKEN_BD_FILE, TMP_TOKEN_BD_FILE]
+    ind_paths = [TMP_TOKEN_IND_FILE, TOKEN_IND_FILE, TOKEN_IND_ALT_FILE] if IS_VERCEL else [TOKEN_IND_FILE, TOKEN_IND_ALT_FILE, TMP_TOKEN_IND_FILE]
+    bd_tokens = _pick_best_token_list(bd_paths, "BD")
+    ind_tokens = _pick_best_token_list(ind_paths, "IND")
     return bd_tokens, ind_tokens
 
 
@@ -275,39 +367,39 @@ def load_cache():
 
 
 def save_region_token_files(bd_tokens, ind_tokens):
-    ok_bd = _write_json_atomic(TOKEN_BD_FILE, bd_tokens)
-    ok_ind = _write_json_atomic(TOKEN_IND_FILE, ind_tokens)
+    if IS_VERCEL:
+        ok_bd = _write_json_atomic(TMP_TOKEN_BD_FILE, bd_tokens)
+        ok_ind = _write_json_atomic(TMP_TOKEN_IND_FILE, ind_tokens)
+        return ok_bd and ok_ind
+    ok_bd = _write_json_atomic(TOKEN_BD_FILE, bd_tokens, fallback_path=TMP_TOKEN_BD_FILE)
+    ok_ind = _write_json_atomic(TOKEN_IND_FILE, ind_tokens, fallback_path=TMP_TOKEN_IND_FILE)
     return ok_bd and ok_ind
 
 
 def load_prebuilt_tokens():
     prebuilt = {}
-    for folder in _search_dirs():
-        for jname in ACCOUNTS_JSON_CANDIDATES:
-            jpath = os.path.join(folder, jname)
-            if not os.path.exists(jpath):
-                continue
-            try:
-                with open(jpath, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, list):
-                    for item in loaded:
-                        if not isinstance(item, dict):
-                            continue
-                        uid = str(item.get("uid") or "").strip()
-                        tok = str(item.get("jwt_token") or item.get("token") or "").strip()
-                        if uid and tok and is_jwt_valid(tok):
-                            reg = str(item.get("region") or "BD").upper()
-                            srv = get_server_url(reg, item.get("server_url"))
-                            prebuilt[uid] = {
-                                "uid": uid,
-                                "token": tok,
-                                "server_url": srv,
-                                "region": reg,
-                                "updated_at": int(time.time()),
-                            }
-            except Exception:
-                pass
+    for _, jpath in _find_matching_files(JSON_NAME_SET):
+        try:
+            with open(jpath, "r", encoding="utf-8-sig") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                for item in loaded:
+                    if not isinstance(item, dict):
+                        continue
+                    uid = str(item.get("uid") or "").strip()
+                    tok = str(item.get("jwt_token") or item.get("token") or "").strip()
+                    if uid and tok and is_jwt_valid(tok):
+                        reg = str(item.get("region") or "BD").upper()
+                        srv = get_server_url(reg, item.get("server_url"))
+                        prebuilt[uid] = {
+                            "uid": uid,
+                            "token": tok,
+                            "server_url": srv,
+                            "region": reg,
+                            "updated_at": int(time.time()),
+                        }
+        except Exception:
+            pass
     return prebuilt
 
 
@@ -503,13 +595,28 @@ async def login_single_account(session, semaphore, account, devices_map, proxies
         if not login_res:
             return uid, None, ml_err
 
+        final_reg = str(login_res.get("region") or pref_region or "BD").upper()
+        if pref_region in ("IND", "IN") and final_reg not in ("IND", "IN"):
+            srv_l = str(login_res.get("server_url") or "").lower()
+            if ("freefireind" in srv_l) or (".ind." in srv_l):
+                final_reg = "IND"
         return uid, {
             "uid": str(uid),
             "token": login_res["token"],
             "server_url": login_res["server_url"],
-            "region": login_res["region"],
+            "region": final_reg,
             "updated_at": int(time.time()),
         }, "OK"
+
+
+def _is_ind_entry(entry):
+    reg = str(entry.get("region") or "").upper().strip()
+    srv = str(entry.get("server_url") or "").lower()
+    if reg in ("IND", "IN"):
+        return True
+    if ("freefireind" in srv) or (".ind." in srv) or ("clientind" in srv):
+        return True
+    return False
 
 
 def _split_by_region(entries):
@@ -522,10 +629,10 @@ def _split_by_region(entries):
         tok = str(entry.get("token") or "").strip()
         if not tok or not is_jwt_valid(tok):
             continue
-        reg = str(entry.get("region") or "BD").upper()
-        if reg in ("IND", "IN"):
+        if _is_ind_entry(entry):
             if tok not in seen_ind:
                 seen_ind.add(tok)
+                entry["region"] = "IND"
                 ind_list.append(entry)
         else:
             if tok not in seen_bd:
@@ -561,11 +668,17 @@ def _print_cli_progress(done, total, ok_cnt, fail_cnt, bd_cnt, ind_cnt, last_err
 
 
 async def ensure_all_tokens(force=False, concurrency=12, max_accounts=None, verbose=False, ci_mode=False):
+    created_files = ensure_account_files()
     saved_bd, saved_ind = load_saved_tokens()
     saved_all = saved_bd + saved_ind
     accounts, sources = load_accounts_with_sources()
 
     if verbose:
+        if created_files:
+            print(
+                f"{C_YLW}[INIT]{C_RST} Created empty files: {C_WHT}{', '.join(created_files)}{C_RST}",
+                flush=True,
+            )
         src_lbl = ", ".join(sources) if sources else "NONE"
         print(
             f"{C_GRN}[ZX TOKEN MANAGER]{C_RST} Loaded: {C_WHT}{len(accounts)}{C_RST} "
@@ -579,11 +692,13 @@ async def ensure_all_tokens(force=False, concurrency=12, max_accounts=None, verb
             return trimmed, len(saved_all), 0, ""
         save_region_token_files([], [])
         if verbose:
+            txt_list = [f for f in sorted(os.listdir(BASE_DIR)) if f.lower().endswith(".txt")]
             print(
-                f"{C_RED}[ERROR] Account.txt / accounts.txt paowa jayni ({BASE_DIR}){C_RST}",
+                f"{C_RED}[ERROR] Account_bd.txt / Account_ind.txt khali!{C_RST} "
+                f"{C_DIM}(Dir: {BASE_DIR} | .txt: {', '.join(txt_list) or 'none'}){C_RST}",
                 flush=True,
             )
-        return [], 0, 0, "No accounts found in Account.txt / accounts.txt"
+        return [], 0, 0, "No uid:pass found in Account_bd.txt / Account_ind.txt"
 
     cache_by_uid = {}
     for item in saved_all:
@@ -620,6 +735,7 @@ async def ensure_all_tokens(force=False, concurrency=12, max_accounts=None, verb
 
     login_failed = 0
     last_error = ""
+    error_counts = {}
     if to_login:
         devices_map = load_devices()
         proxies = load_proxies()
@@ -672,14 +788,16 @@ async def ensure_all_tokens(force=False, concurrency=12, max_accounts=None, verb
                         cache_by_uid[uid_k] = entry
                         ready.append(entry)
                         ok_cnt += 1
-                        if str(entry.get("region", "")).upper() in ("IND", "IN"):
+                        if _is_ind_entry(entry):
                             ind_live += 1
                         else:
                             bd_live += 1
                     else:
                         login_failed += 1
-                        if err_reason and not last_error:
-                            last_error = err_reason
+                        if err_reason:
+                            error_counts[err_reason] = error_counts.get(err_reason, 0) + 1
+                            if not last_error:
+                                last_error = err_reason
                         prev = cache_by_uid.get(uid_k)
                         if prev and is_jwt_valid(prev.get("token", "")) and prev not in ready:
                             ready.append(prev)
@@ -718,6 +836,9 @@ async def ensure_all_tokens(force=False, concurrency=12, max_accounts=None, verb
                 flush=True,
             )
 
+    if error_counts:
+        top_errs = sorted(error_counts.items(), key=lambda kv: kv[1], reverse=True)[:3]
+        last_error = ", ".join(f"{k}({v})" for k, v in top_errs)
     combined = bd_tokens + ind_tokens
     if max_accounts is not None:
         combined = combined[:max_accounts]
@@ -734,10 +855,11 @@ async def build_workflow_files(force=False, concurrency=12, limit=None, verbose=
         ci_mode=ci_mode,
     )
     bd_tokens, ind_tokens = load_saved_tokens()
-    if not os.path.exists(TOKEN_BD_FILE):
-        _write_json_atomic(TOKEN_BD_FILE, bd_tokens)
-    if not os.path.exists(TOKEN_IND_FILE):
-        _write_json_atomic(TOKEN_IND_FILE, ind_tokens)
+    if not IS_VERCEL:
+        if not os.path.exists(TOKEN_BD_FILE):
+            _write_json_atomic(TOKEN_BD_FILE, bd_tokens)
+        if not os.path.exists(TOKEN_IND_FILE):
+            _write_json_atomic(TOKEN_IND_FILE, ind_tokens)
     elapsed = round(time.perf_counter() - start_t, 2)
     return {
         "accounts_loaded": total_accounts,
@@ -781,8 +903,8 @@ def main():
         f"Time: {C_DIM}{summary['time_taken_sec']}s{C_RST}",
         flush=True,
     )
-    if summary["last_error"] and summary["total_valid"] == 0:
-        print(f"{C_RED}[DETAIL]{C_RST} {summary['last_error']}", flush=True)
+    if summary["last_error"] and summary["login_failed"] > 0:
+        print(f"{C_RED}[FAIL REASONS]{C_RST} {summary['last_error']}", flush=True)
     if ci_mode:
         print(json.dumps(summary, indent=2), flush=True)
 
