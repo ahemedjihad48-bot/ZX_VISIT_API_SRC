@@ -22,7 +22,7 @@ from utils import (
     GEN_UA_UNITY,
     GEN_UVER,
     RELEASE_VERSION,
-    create_encrypted_uid_payload,
+    create_uid_payload_variants,
     extract_profile_info,
     get_server_url,
 )
@@ -35,14 +35,15 @@ DEFAULT_VISITS = 10000
 DEFAULT_TOKEN_DELAY = 1.05
 DEFAULT_MAX_CONCURRENCY = 200
 DEFAULT_MAX_ACCOUNTS = 0
-DEFAULT_VERCEL_BUDGET = float(os.environ.get("VERCEL_TIME_BUDGET", "50"))
-MIN_VALID_BODY_BYTES = 32
+DEFAULT_VERCEL_BUDGET = float(os.environ.get("VERCEL_TIME_BUDGET", "45"))
+MIN_VALID_BODY_BYTES = 16
 REQUEST_TIMEOUT = 10 if IS_VERCEL else 12
 REMOTE_CACHE_TTL = 300
 MAX_STORED_JOBS = 50
 
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
+_WIN_PAYLOAD_MODE = None
 _REMOTE_CACHE = {
     "fetched_at": 0.0,
     "bd": [],
@@ -150,43 +151,82 @@ def _update_job(job_id, **fields):
             job.update(fields)
 
 
-async def probe_target_server(session, uid, payload, tokens):
+async def probe_target_server(session, uid, tokens):
+    global _WIN_PAYLOAD_MODE
+
     tokens_by_server = {}
+    region_by_server = {}
     server_order = []
 
     for entry in tokens:
         srv = get_server_url(entry.get("region", ""), entry.get("server_url"))
         if srv not in tokens_by_server:
             tokens_by_server[srv] = []
+            region_by_server[srv] = str(entry.get("region") or "BD").upper()
             server_order.append(srv)
-        if len(tokens_by_server[srv]) < 3:
+        if len(tokens_by_server[srv]) < 2:
             tokens_by_server[srv].append(entry["token"])
 
     for srv in CLUSTER_SERVERS:
         if srv not in tokens_by_server and tokens:
-            tokens_by_server[srv] = [t["token"] for t in tokens[:2]]
+            tokens_by_server[srv] = [tokens[0]["token"]]
+            region_by_server[srv] = "IND" if ("freefireind" in srv or ".ind." in srv) else "BD"
             server_order.append(srv)
 
-    for srv in server_order:
-        url = f"{srv}/GetPlayerPersonalShow"
-        host = extract_host(srv)
-        for tok in tokens_by_server[srv]:
-            headers = build_headers(tok, host)
-            try:
-                async with session.post(url, data=payload, headers=headers) as resp:
-                    if resp.status != 200:
-                        continue
-                    body = await resp.read()
-                    if not body or len(body) < MIN_VALID_BODY_BYTES:
-                        continue
-                    profile = extract_profile_info(body)
-                    if profile and (profile["uid"] == uid or profile["nickname"]):
-                        return srv, profile, tok
-            except Exception:
-                continue
+    variants = create_uid_payload_variants(uid)
+    if _WIN_PAYLOAD_MODE:
+        variants.sort(key=lambda pair: 0 if pair[0] == _WIN_PAYLOAD_MODE else 1)
+
+    probe_errors = {}
+    fallback_200 = None
+
+    for mode_name, payload in variants:
+        for srv in server_order:
+            url = f"{srv}/GetPlayerPersonalShow"
+            host = extract_host(srv)
+            for tok in tokens_by_server[srv]:
+                headers = build_headers(tok, host)
+                try:
+                    async with session.post(url, data=payload, headers=headers) as resp:
+                        body = await resp.read()
+                        blen = len(body) if body else 0
+                        if resp.status != 200:
+                            probe_errors[f"{host}:{mode_name}"] = f"HTTP_{resp.status}"
+                            if resp.status in (401, 403):
+                                continue
+                            break
+                        if blen < MIN_VALID_BODY_BYTES:
+                            probe_errors[f"{host}:{mode_name}"] = f"EMPTY_200_{blen}B"
+                            break
+                        profile = extract_profile_info(body)
+                        if profile and (profile["uid"] == uid or profile["nickname"]):
+                            _WIN_PAYLOAD_MODE = mode_name
+                            return srv, profile, tok, payload, mode_name, probe_errors
+                        if fallback_200 is None and blen >= 40:
+                            fallback_200 = (
+                                srv,
+                                {
+                                    "uid": int(uid),
+                                    "nickname": "",
+                                    "region": region_by_server.get(srv, "BD"),
+                                    "level": 0,
+                                    "likes": 0,
+                                },
+                                tok,
+                                payload,
+                                mode_name,
+                            )
+                except Exception as e:
+                    probe_errors[f"{host}:{mode_name}"] = type(e).__name__
+                    break
+
+    if fallback_200 is not None:
+        srv, prof, tok, payload, mode_name = fallback_200
+        _WIN_PAYLOAD_MODE = mode_name
+        return srv, prof, tok, payload, mode_name, probe_errors
 
     fallback_srv = server_order[0] if server_order else "https://clientbp.ppmainecoonghj.com"
-    return fallback_srv, None, None
+    return fallback_srv, None, None, None, "", probe_errors
 
 
 async def dispatch_paced_visits(
@@ -199,7 +239,6 @@ async def dispatch_paced_visits(
     proxies=None,
     job_id=None,
 ):
-    payload = create_encrypted_uid_payload(uid)
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -219,19 +258,23 @@ async def dispatch_paced_visits(
     deadline = (start_t + time_budget) if (time_budget and time_budget > 0) else None
 
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-        target_server, profile, probe_token = await probe_target_server(session, uid, payload, tokens)
-        if not profile:
+        target_server, profile, probe_token, payload, payload_mode, probe_errors = await probe_target_server(
+            session, uid, tokens
+        )
+        if not profile or not payload:
+            err_summary = ", ".join(f"{k}={v}" for k, v in list(probe_errors.items())[:5])
             return {
                 "ok": False,
                 "profile": None,
                 "server_url": target_server,
+                "payload_mode": "",
                 "verified": 0,
                 "failed": 0,
                 "throttled": 0,
                 "dead_tokens": 0,
                 "accounts_used": 0,
                 "budget_hit": False,
-                "detail": f"Probe failed on {target_server}",
+                "detail": f"Probe failed: {err_summary or target_server}",
             }
 
         detected_region = str(profile.get("region") or "").upper()
@@ -262,6 +305,7 @@ async def dispatch_paced_visits(
                 "ok": False,
                 "profile": profile,
                 "server_url": target_server,
+                "payload_mode": payload_mode,
                 "verified": 0,
                 "failed": 0,
                 "throttled": 0,
@@ -309,6 +353,7 @@ async def dispatch_paced_visits(
                 "ok": True,
                 "profile": profile,
                 "server_url": target_server,
+                "payload_mode": payload_mode,
                 "verified": 1,
                 "failed": 0,
                 "throttled": 0,
@@ -468,6 +513,7 @@ async def dispatch_paced_visits(
             "ok": True,
             "profile": profile,
             "server_url": target_server,
+            "payload_mode": payload_mode,
             "verified": min(state["verified"], target_visits),
             "failed": state["failed"],
             "throttled": state["throttled"],
@@ -605,8 +651,9 @@ def index():
         "default_token_delay_sec": DEFAULT_TOKEN_DELAY,
         "vercel_time_budget_sec": DEFAULT_VERCEL_BUDGET if IS_VERCEL else 0,
         "endpoints": [
+            "/visit?uid=10609031393",
+            "/visit?uid=10609031393&count=10000&delay=1.05",
             "/send-visit?uid=10609031393",
-            "/send-visit?uid=10609031393&count=10000&delay=1.05",
             "/refresh",
         ],
     })
@@ -664,7 +711,7 @@ def job_status():
         return jsonify({
             "status": "info",
             "platform": "vercel",
-            "message": "Background jobs are disabled on Vercel serverless. Call /send-visit directly.",
+            "message": "Background jobs are disabled on Vercel serverless. Call /visit?uid=<UID> directly.",
         }), 200
     job_id = request.args.get("job_id", "").strip()
     with _JOBS_LOCK:
@@ -676,11 +723,11 @@ def job_status():
         return jsonify(dict(job)), 200
 
 
+@app.route("/visit", methods=["GET"])
 @app.route("/send-visit", methods=["GET"])
 @app.route("/send_visit", methods=["GET"])
-@app.route("/visit", methods=["GET"])
-@app.route("/api/send-visit", methods=["GET"])
 @app.route("/api/visit", methods=["GET"])
+@app.route("/api/send-visit", methods=["GET"])
 def send_visit():
     uid_str = request.args.get("uid", "").strip()
     return _process_visit_request(uid_str)
@@ -688,7 +735,7 @@ def send_visit():
 
 def _process_visit_request(uid_str):
     if not uid_str.isdigit():
-        return jsonify({"status": "error", "message": "Valid uid parameter required"}), 400
+        return jsonify({"status": "error", "message": "Valid numeric uid parameter required"}), 400
 
     try:
         target_visits = int(request.args.get("count", DEFAULT_VISITS))
@@ -796,6 +843,7 @@ def _process_visit_request(uid_str):
         "status": "partial" if is_partial else "success",
         "platform": "vercel" if IS_VERCEL else "server",
         "token_source": result.get("token_source", "local"),
+        "payload_mode": result.get("payload_mode", ""),
         "uid": int(uid_str),
         "region": profile.get("region", "AUTO"),
         "nickname": profile.get("nickname", ""),
@@ -813,7 +861,7 @@ def _process_visit_request(uid_str):
         "time_taken_sec": elapsed,
     }
     if is_partial:
-        payload_out["next_url"] = f"/send-visit?uid={uid_str}&count={remaining}&delay={token_delay}"
+        payload_out["next_url"] = f"/visit?uid={uid_str}&count={remaining}&delay={token_delay}"
     return jsonify(payload_out), 200
 
 
@@ -830,8 +878,8 @@ def not_found_handler(_err):
         "requested_path": request.path,
         "valid_endpoints": [
             "/",
-            "/send-visit?uid=10609031393",
             "/visit?uid=10609031393",
+            "/send-visit?uid=10609031393",
             "/refresh",
             "/status",
         ],
